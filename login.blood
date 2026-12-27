@@ -1,0 +1,190 @@
+/// Logging in with a digest (RFC 2069, 2617 and 7616), or in plain text when a camera knows nothing better.
+///
+/// MD5 is what the protocol prescribes; it protects no account of ours.
+namespace rtsp
+
+@derive(Copy, Eq, Show)
+pub enum Scheme {
+    Sha256
+    Md5
+    Basic
+}
+
+/// What a camera asks for in `WWW-Authenticate`.
+pub struct Challenge {
+    pub scheme: Scheme
+    pub realm: str
+    pub nonce: str
+    pub opaque: Option<str>
+    /// The camera takes `qop=auth`.
+    pub qop: bool
+    /// The login was right, but its nonce too old.
+    pub stale: bool
+}
+
+/// The best of the challenges in a message.
+pub fn Challenge.choose(m: Message) -> Option<Challenge> {
+    let best: Option<Challenge> = .None
+    for h in m.headers {
+        if !std.text.eq_ignore_ascii_case(h.name, "www-authenticate") { continue }
+        let .Some(found) = Challenge.parse(h.value) else { continue }
+        let better = match best { .Some(b) => strength(found.scheme) > strength(b.scheme), .None => true }
+        if better { best = .Some(found) }
+    }
+    best
+}
+
+priv fn strength(s: Scheme) -> u32 { match s { .Sha256 => 3, .Md5 => 2, .Basic => 1 } }
+
+pub fn Challenge.parse(value: str) -> Option<Challenge> {
+    let (kind, rest) = cut(value, ' ')?
+    let fields = fields_of(rest)
+    let realm = field(fields, "realm") ?? ""
+    if std.text.eq_ignore_ascii_case(kind, "basic") {
+        return .Some(Challenge { scheme: .Basic, realm, nonce: "", opaque: .None, qop: false, stale: false })
+    }
+    if !std.text.eq_ignore_ascii_case(kind, "digest") { return .None }
+    let algorithm = field(fields, "algorithm") ?? "MD5"
+    let scheme: Scheme = if std.text.eq_ignore_ascii_case(algorithm, "MD5") {
+        .Md5
+    } else if std.text.eq_ignore_ascii_case(algorithm, "SHA-256") {
+        .Sha256
+    } else {
+        return .None
+    }
+    let qop = false
+    for word in (field(fields, "qop") ?? "").split(",") {
+        if std.text.eq_ignore_ascii_case(word.trim(), "auth") { qop = true }
+    }
+    .Some(Challenge {
+        scheme, realm, nonce: field(fields, "nonce")?, opaque: field(fields, "opaque"), qop,
+        stale: std.text.eq_ignore_ascii_case(field(fields, "stale") ?? "", "true"),
+    })
+}
+
+/// Splits `a="x, y", b=z`. A quoted value may hold commas and escaped quotes.
+priv fn fields_of(text: str) -> Vec<Header> {
+    let out: Vec<Header> = []
+    let bytes = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let name_from = i
+        while i < bytes.len() && bytes[i] != '=' && bytes[i] != ',' { i += 1 }
+        let name = std.text.from_utf8_lossy(bytes[name_from..i])
+        if i >= bytes.len() || bytes[i] == ',' {
+            i += 1
+            continue
+        }
+        i += 1
+        let value = std.bytes.Bytes.new()
+        while i < bytes.len() && bytes[i] == ' ' { i += 1 }
+        if i < bytes.len() && bytes[i] == '"' {
+            i += 1
+            while i < bytes.len() && bytes[i] != '"' {
+                if bytes[i] == '\\' && i + 1 < bytes.len() { i += 1 }
+                value.push_byte(bytes[i])
+                i += 1
+            }
+            while i < bytes.len() && bytes[i] != ',' { i += 1 }
+        } else {
+            while i < bytes.len() && bytes[i] != ',' {
+                value.push_byte(bytes[i])
+                i += 1
+            }
+        }
+        i += 1
+        out.push(Header {
+            name: name.trim().clone(), value: std.text.from_utf8_lossy(value.view_of()).trim().clone(),
+        })
+    }
+    out
+}
+
+priv fn field(fields: [Header], name: str) -> Option<str> {
+    for f in fields {
+        if std.text.eq_ignore_ascii_case(f.name, name) { return .Some(f.value.clone()) }
+    }
+    .None
+}
+
+/// A login in use.
+struct Login {
+    challenge: Challenge
+    username: str
+    password: str
+    /// Random text of ours.
+    cnonce: str
+}
+
+/// The value of `Authorization` for a request, the `count`th with this nonce.
+fn Login.answer(l: Login, count: u32, method: str, uri: str) -> str {
+    let c = l.challenge
+    if c.scheme == .Basic {
+        let pair = std.enc.base64_str(std.bytes.of_str("${l.username}:${l.password}"), std.enc.Base64.Standard)
+        return "Basic ${pair}"
+    }
+    let turn = std.text.fmt_hex_u64(count.to_u64(), 8)
+    let secret = digest(c.scheme, "${l.username}:${c.realm}:${l.password}")
+    let request = digest(c.scheme, "${method}:${uri}")
+    let response = if c.qop {
+        digest(c.scheme, "${secret}:${c.nonce}:${turn}:${l.cnonce}:auth:${request}")
+    } else {
+        digest(c.scheme, "${secret}:${c.nonce}:${request}")
+    }
+    let out = "Digest username=${quoted(l.username)}, realm=${quoted(c.realm)}, nonce=${quoted(c.nonce)}, "
+    out.push("uri=${quoted(uri)}, response=\"${response}\"")
+    if c.scheme == .Sha256 { out.push(", algorithm=SHA-256") }
+    if c.opaque is .Some(opaque) { out.push(", opaque=${quoted(opaque)}") }
+    if c.qop { out.push(", qop=auth, nc=${turn}, cnonce=\"${l.cnonce}\"") }
+    out
+}
+
+/// The hash of `text` in hexadecimal.
+priv fn digest(scheme: Scheme, text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    if scheme == .Sha256 { std.enc.hex_str(std.crypto.sha256(bytes)) } else { std.enc.hex_str(std.crypto.md5(bytes)) }
+}
+
+/// `text` between quotes. A line break in it would end the header, so control characters go.
+priv fn quoted(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for byte in std.bytes.of_str(text) {
+        if byte < ' ' || byte == 127 { continue }
+        if byte == '"' || byte == '\\' { out.push_byte('\\') }
+        out.push_byte(byte)
+    }
+    out.push_byte('"')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Checks the `Authorization` of a client of ours. `password_of` is the plain password of this user.
+pub fn is_login_right(value: str, method: str, username: str, password: str, realm: str, nonce: str) -> bool {
+    let .Some((kind, rest)) = cut(value, ' ') else { return false }
+    if std.text.eq_ignore_ascii_case(kind, "basic") {
+        let wanted = std.enc.base64_str(std.bytes.of_str("${username}:${password}"), std.enc.Base64.Standard)
+        return is_same(rest, wanted)
+    }
+    if !std.text.eq_ignore_ascii_case(kind, "digest") { return false }
+    let fields = fields_of(rest)
+    if (field(fields, "username") ?? "") != username || (field(fields, "nonce") ?? "") != nonce { return false }
+    let uri = field(fields, "uri") ?? ""
+    let secret = digest(.Md5, "${username}:${realm}:${password}")
+    let request = digest(.Md5, "${method}:${uri}")
+    let expected = if field(fields, "qop") is .Some(qop) {
+        let count = field(fields, "nc") ?? ""
+        let cnonce = field(fields, "cnonce") ?? ""
+        digest(.Md5, "${secret}:${nonce}:${count}:${cnonce}:${qop}:${request}")
+    } else {
+        digest(.Md5, "${secret}:${nonce}:${request}")
+    }
+    is_same(field(fields, "response") ?? "", expected)
+}
+
+/// Compares without telling by its duration where the texts differ.
+priv fn is_same(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let difference: u8 = 0
+    for i in 0..a.len() { difference |= a.byte(i) ^ b.byte(i) }
+    difference == 0
+}

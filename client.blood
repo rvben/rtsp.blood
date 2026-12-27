@@ -1,0 +1,566 @@
+/// Asks a camera for its streams and takes them apart into packets.
+namespace rtsp
+
+/// How long the camera may take for an answer.
+priv const ANSWER_US: u64 = 10_000_000
+/// How often the camera hears what we receive.
+priv const REPORT_US: u64 = 5_000_000
+/// How many bytes that make no sense are skipped before the connection is given up.
+priv const MAX_SKIPPED: u64 = 131072
+/// A camera that does not read gets no more answers to its requests once this much waits for it.
+priv const MAX_UNSENT: u64 = 65536
+
+pub struct Options {
+    pub url: Url
+    pub sound: bool
+    /// Also ask for a channel to the speaker of the camera.
+    pub talk: bool
+    /// Local UDP ports for the packets of video and sound; the reports use the ports after them. Without
+    /// them the packets come in the connection itself.
+    pub ports: Option<(u16, u16)>
+    /// Random text, for the login.
+    pub nonce: str
+    /// Random, to tell us from other receivers.
+    pub ssrc: u32
+}
+
+pub struct VideoTrack {
+    pub payload_type: u8
+    pub codec: VideoCodec
+    /// Parameter sets from SDP, in decoding order, without start codes.
+    pub sets: Vec<Vec<u8>>
+}
+
+pub enum SoundKind {
+    Aac(Vec<u8>)
+    Plain(Law)
+}
+
+pub struct SoundTrack {
+    pub payload_type: u8
+    pub clock: u32
+    pub kind: SoundKind
+}
+
+pub struct TalkTrack {
+    pub payload_type: u8
+    pub clock: u32
+    pub law: Law
+}
+
+priv struct Place {
+    control: str = ""
+    /// Channels of the packets and the reports.
+    channel: u8 = 0
+    report_channel: u8 = 0
+    /// Where the camera sends from with UDP.
+    server_ports: Option<(u16, u16)> = .None
+    ready: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum Step {
+    Options
+    Describe
+    Video
+    Sound
+    Talk
+    Play
+    Playing
+    Over
+}
+
+pub enum Event {
+    /// Everything that came is used up.
+    More
+    /// The tracks are known, and packets may follow.
+    Prepared
+    /// The camera says that it plays.
+    Playing
+    /// An RTP packet; it lies in `input` until `next` is called again.
+    Packet { stream: Stream, from: u64, to: u64 }
+    Failed(Failure)
+}
+
+pub struct Client {
+    /// Bytes from the camera go to the end of this.
+    pub input: std.bytes.Bytes
+    /// Bytes for the camera; whoever sends them takes them out.
+    pub output: std.bytes.Bytes
+    pub video: Option<VideoTrack>
+    pub sound: Option<SoundTrack>
+    pub talk: Option<TalkTrack>
+    /// Sound that the camera offers, but in no way that is understood.
+    pub other_sound: Option<str>
+    priv options: Options
+    priv step: Step
+    priv at: u64
+    priv number: u32
+    /// When the answer that is awaited was asked for.
+    priv asked_us: Option<u64>
+    priv login: Option<Login>
+    /// How many requests used the nonce of this login.
+    priv answers: u32
+    /// How often this request was repeated with another login.
+    priv logins: u32
+    priv session: str
+    priv timeout_us: u64
+    priv alive_us: u64
+    priv told_us: u64
+    priv can_get_parameter: bool
+    priv base: str
+    priv places: [Place; 3]
+    priv video_reception: Reception
+    priv sound_reception: Reception
+    priv heard: bool
+    priv in_step: bool
+    priv skipped: u64
+}
+
+/// Starts a session: the first request is in `output`.
+pub fn Client.new(move options: Options, now_us: u64) -> Client {
+    let base = options.url.plain()
+    let c = Client {
+        input: std.bytes.Bytes.with_capacity(262144), output: std.bytes.Bytes.new(), video: .None, sound: .None,
+        talk: .None, other_sound: .None, options, step: .Options, at: 0, number: 0, asked_us: .None, login: .None,
+        answers: 0, logins: 0, session: "", timeout_us: 60_000_000, alive_us: now_us, told_us: now_us, can_get_parameter: false,
+        base, places: [Place {}, Place {}, Place {}], video_reception: Reception.new(90000),
+        sound_reception: Reception.new(8000), heard: false, in_step: true, skipped: 0,
+    }
+    c.ask(now_us)
+    c
+}
+
+priv fn index_of(s: Stream) -> u64 { match s { .Video => 0, .Sound => 1, .Talk => 2 } }
+
+/// The channel for packets to the speaker, or for UDP the port of the camera.
+pub fn Client.talk_channel(c: Client) -> u8 { c.places[2].channel }
+
+/// Where the camera sends the packets of a stream from, with UDP.
+pub fn Client.server_ports(c: Client, s: Stream) -> Option<(u16, u16)> { c.places[index_of(s)].server_ports }
+
+/// How many packets never came.
+pub fn Client.lost(c: Client) -> u64 { c.video_reception.lost() + c.sound_reception.lost() }
+
+pub fn Client.is_playing(c: Client) -> bool { c.step == .Playing }
+
+/// Writes the request of the current step.
+priv fn Client.ask(mut c: Client, now_us: u64) {
+    match c.step {
+        .Options => {
+            let uri = c.options.url.plain()
+            c.request("OPTIONS", uri, "")
+        }
+        .Describe => {
+            let uri = c.options.url.plain()
+            let more = if c.options.talk { "Require: www.onvif.org/ver20/backchannel\r\n" } else { "" }
+            c.request("DESCRIBE", uri, "Accept: application/sdp\r\n${more}")
+        }
+        .Video => c.set_up(.Video)
+        .Sound => c.set_up(.Sound)
+        .Talk => c.set_up(.Talk)
+        .Play => {
+            let uri = c.base.clone()
+            c.request("PLAY", uri, "Range: npt=0.000-\r\n")
+        }
+        .Playing | .Over => return
+    }
+    c.asked_us = .Some(now_us)
+}
+
+priv fn Client.set_up(mut c: Client, s: Stream) {
+    let i = index_of(s)
+    let uri = c.places[i].control.clone()
+    let first = i * 2
+    let transport = "RTP/AVP/TCP;unicast;interleaved=${first}-${first + 1}"
+    if c.options.ports is .Some((video, sound)) {
+        let port = match s { .Video => video, _ => sound }
+        if s != .Talk { transport = "RTP/AVP;unicast;client_port=${port}-${port.to_u32() + 1}" }
+    }
+    c.request("SETUP", uri, "Transport: ${transport}\r\n")
+}
+
+priv fn Client.request(mut c: Client, method: str, uri: str, more: str) {
+    c.number += 1
+    c.output.push_str("${method} ${uri} RTSP/1.0\r\nCSeq: ${c.number}\r\nUser-Agent: ${AGENT}\r\n")
+    if !c.session.is_empty() { c.output.push_str("Session: ${c.session}\r\n") }
+    if c.login is .Some(login) {
+        c.answers += 1
+        let answer = login.answer(c.answers, method, uri)
+        c.output.push_str("Authorization: ${answer}\r\n")
+    }
+    c.output.push_str(more)
+    c.output.push_str("\r\n")
+}
+
+/// Takes the next thing out of `input`. Call it until it says `More` or `Failed`.
+pub fn Client.next(mut c: Client, now_us: u64) -> Event {
+    while c.step != .Over {
+        if !c.in_step && !c.looks_right() {
+            c.at += 1
+            c.skipped += 1
+            if c.skipped > MAX_SKIPPED { return c.fail(.Garbage) }
+            continue
+        }
+        match next_piece(c.input.view_of(), c.at) {
+            .More => {
+                if c.at > 0 { c.input.consume(c.at) }
+                c.at = 0
+                return .More
+            }
+            .Garbage => {
+                // What never spoke RTSP is something else. A camera that did has miscounted a packet.
+                if !c.heard { return c.fail(.Garbage) }
+                c.in_step = false
+                // This byte is passed over even when what follows it looks like the start of an answer.
+                c.at += 1
+                c.skipped += 1
+                if c.skipped > MAX_SKIPPED { return c.fail(.Garbage) }
+            }
+            .Packet { channel, from, to } => {
+                c.at = to
+                if c.packet(channel, from, to, now_us) is .Some(event) { return event }
+            }
+            .Message { message, to } => {
+                c.at = to
+                c.heard = true
+                c.in_step = true
+                if c.message(message, now_us) is .Some(event) { return event }
+            }
+        }
+    }
+    .Failed(.Ended)
+}
+
+priv fn Client.fail(mut c: Client, move failure: Failure) -> Event {
+    c.step = .Over
+    .Failed(failure)
+}
+
+/// Whether a packet or an answer can start here. Says yes when too little is there to tell.
+priv fn Client.looks_right(c: Client) -> bool {
+    let left = c.input.len() - c.at
+    if left == 0 { return true }
+    let input = c.input.view_of()[c.at..c.input.len()]
+    if input[0] == '$' {
+        if left > 1 && !c.is_channel(input[1]) { return false }
+        return left <= 4 || input[4] >> 6 == 2
+    }
+    let start = b"RTSP/1."
+    for i in 0..std.num.min(left, 7) {
+        if input[i] != start[i] { return false }
+    }
+    true
+}
+
+priv fn Client.is_channel(c: Client, channel: u8) -> bool {
+    for p in c.places {
+        if p.ready && (p.channel == channel || p.report_channel == channel) { return true }
+    }
+    false
+}
+
+priv fn Client.packet(mut c: Client, channel: u8, from: u64, to: u64, now_us: u64) -> Option<Event> {
+    if c.step != .Play && c.step != .Playing { return .None }
+    for i in 0..2u64 {
+        if !c.places[i].ready { continue }
+        let stream: Stream = if i == 0 { .Video } else { .Sound }
+        if c.places[i].report_channel == channel {
+            let packets = c.input.view_of()[from..to].to_vec()
+            c.hear(stream, packets, now_us)
+            return .None
+        }
+        if c.places[i].channel != channel { continue }
+        let header = RtpHeader.parse(c.input.view_of()[from..to])
+        let .Some(h) = header else { return .None }
+        c.in_step = true
+        c.skipped = 0
+        c.note(stream, h, now_us)
+        return .Some(.Packet { stream, from, to })
+    }
+    .None
+}
+
+/// Counts a packet that came over UDP. Those in the connection are counted by `next`.
+pub fn Client.note(mut c: Client, stream: Stream, h: RtpHeader, now_us: u64) {
+    match stream {
+        .Video => c.video_reception.note(h, now_us)
+        .Sound => c.sound_reception.note(h, now_us)
+        .Talk => {}
+    }
+}
+
+/// Takes the reports of the camera about a stream.
+pub fn Client.hear(mut c: Client, stream: Stream, packets: [u8], now_us: u64) {
+    match stream {
+        .Video => c.video_reception.hear(packets, now_us)
+        .Sound => c.sound_reception.hear(packets, now_us)
+        .Talk => {}
+    }
+}
+
+/// Our report about a stream, for UDP.
+pub fn Client.tell(mut c: Client, stream: Stream, now_us: u64) -> Option<Vec<u8>> {
+    let own = c.options.ssrc
+    match stream {
+        .Video => c.video_reception.tell(own, now_us)
+        .Sound => c.sound_reception.tell(own, now_us)
+        .Talk => .None
+    }
+}
+
+/// Keeps the session alive. Call it about once a second.
+pub fn Client.tick(mut c: Client, now_us: u64) -> Option<Failure> {
+    if c.step == .Over { return .None }
+    if c.step != .Playing {
+        if c.asked_us is .Some(asked) && now_us > asked + ANSWER_US {
+            c.step = .Over
+            return .Some(.Timeout)
+        }
+        return .None
+    }
+    if now_us > c.told_us + REPORT_US {
+        c.told_us = now_us
+        if c.options.ports.is_none() {
+            for i in 0..2u64 {
+                let stream: Stream = if i == 0 { .Video } else { .Sound }
+                if c.tell(stream, now_us) is .Some(report) {
+                    c.output.push_byte('$')
+                    c.output.push_byte(c.places[i].report_channel)
+                    c.output.push_u16_be(report.len().to_u16())
+                    c.output.push_bytes(report)
+                }
+            }
+        }
+    }
+    if now_us > c.alive_us + std.num.min(c.timeout_us / 2, 30_000_000) {
+        c.alive_us = now_us
+        let uri = c.base.clone()
+        c.request(if c.can_get_parameter { "GET_PARAMETER" } else { "OPTIONS" }, uri, "")
+    }
+    .None
+}
+
+/// Says goodbye, so that the camera frees the session at once.
+pub fn Client.close(mut c: Client) {
+    if c.step != .Over && !c.session.is_empty() {
+        let uri = c.base.clone()
+        c.request("TEARDOWN", uri, "")
+    }
+    c.step = .Over
+}
+
+priv fn Client.message(mut c: Client, m: Message, now_us: u64) -> Option<Event> {
+    let .Some(status) = m.status() else {
+        // A request of the camera. It gets a yes, so that it does not give up on us.
+        let number = m.header("cseq") ?? "0"
+        if c.output.len() < MAX_UNSENT { c.output.push_str("RTSP/1.0 200 OK\r\nCSeq: ${number}\r\n\r\n") }
+        return .None
+    }
+    if status < 200 { return .None }
+    if c.step == .Playing {
+        // An answer to a sign of life. A new nonce is used from the next one on.
+        if status == 401 { c.log_in(m) }
+        return .None
+    }
+    c.asked_us = .None
+    if status == 401 {
+        if c.options.url.username.is_empty() { return .Some(c.fail(.LoginNeeded)) }
+        let stale = match Challenge.choose(m) { .Some(challenge) => challenge.stale, .None => false }
+        if c.logins >= 3 || (c.logins >= 1 && !stale) || !c.log_in(m) { return .Some(c.fail(.LoginRefused)) }
+        c.logins += 1
+        c.ask(now_us)
+        return .None
+    }
+    c.logins = 0
+    match c.step {
+        .Options => {
+            let words = std.text.ascii_upper_str(m.header("public") ?? "")
+            c.can_get_parameter = words.contains("GET_PARAMETER")
+            c.go(.Describe, now_us)
+        }
+        .Describe => {
+            if status >= 400 && c.options.talk && status != 404 {
+                // A camera that knows no talk channel refuses the whole question.
+                c.options.talk = false
+                c.ask(now_us)
+                return .None
+            }
+            if refusal(status) is .Some(failure) { return .Some(c.fail(failure)) }
+            if c.describe(m) is .Some(failure) { return .Some(c.fail(failure)) }
+            c.go(.Video, now_us)
+        }
+        .Video => {
+            if refusal(status) is .Some(failure) { return .Some(c.fail(failure)) }
+            if !c.placed(m, .Video) { return .Some(c.fail(.Transport)) }
+            c.after_video(now_us)
+        }
+        .Sound => {
+            // Without sound there is still a picture.
+            if status != 200 || !c.placed(m, .Sound) { c.sound = .None }
+            c.after_sound(now_us)
+        }
+        .Talk => {
+            if status != 200 || !c.placed(m, .Talk) { c.talk = .None }
+            c.go(.Play, now_us)
+        }
+        .Play => {
+            if refusal(status) is .Some(failure) { return .Some(c.fail(failure)) }
+            c.step = .Playing
+            c.alive_us = now_us
+            c.told_us = now_us
+            return .Some(.Playing)
+        }
+        .Playing | .Over => return .None
+    }
+    if c.step == .Play { .Some(.Prepared) } else { .None }
+}
+
+priv fn Client.log_in(mut c: Client, m: Message) -> bool {
+    let .Some(challenge) = Challenge.choose(m) else { return false }
+    c.login = .Some(Login {
+        challenge, username: c.options.url.username.clone(), password: c.options.url.password.clone(),
+        cnonce: c.options.nonce.clone(),
+    })
+    c.answers = 0
+    true
+}
+
+priv fn refusal(status: u32) -> Option<Failure> {
+    match status {
+        200 => .None
+        403 => .Some(.LoginRefused)
+        404 => .Some(.NotFound)
+        461 => .Some(.Transport)
+        _ => .Some(.Status(status))
+    }
+}
+
+priv fn Client.go(mut c: Client, step: Step, now_us: u64) {
+    c.step = step
+    c.ask(now_us)
+}
+
+priv fn Client.after_video(mut c: Client, now_us: u64) {
+    if c.sound.is_some() { c.go(.Sound, now_us) } else { c.after_sound(now_us) }
+}
+
+priv fn Client.after_sound(mut c: Client, now_us: u64) {
+    if c.talk.is_some() { c.go(.Talk, now_us) } else { c.go(.Play, now_us) }
+}
+
+/// Chooses the media.
+priv fn Client.describe(mut c: Client, m: Message) -> Option<Failure> {
+    let base = m.header("content-base") ?? (m.header("content-location") ?? "")
+    if base.is_empty() { base = c.options.url.plain() }
+    let d = Description.parse(std.text.from_utf8_lossy(m.body))
+    let offer = ""
+    for medium in d.media {
+        if medium.kind == "video" && c.video.is_none() {
+            for coding in medium.codings {
+                if video_of(coding) is .Some(track) {
+                    c.video = .Some(track)
+                    c.places[0].control = c.options.url.control(base, medium.control)
+                    break
+                }
+                if offer.is_empty() { offer = coding.name.clone() }
+            }
+        } else if medium.kind == "audio" {
+            for coding in medium.codings {
+                if c.options.talk && medium.direction == .Receive {
+                    if c.talk.is_some() { break }
+                    if coding.clock != 8000 || law_of(coding.name).is_none() { continue }
+                    c.talk = .Some(TalkTrack {
+                        payload_type: coding.payload_type, clock: coding.clock, law: law_of(coding.name) ?? .Mu,
+                    })
+                    c.places[2].control = c.options.url.control(base, medium.control)
+                    break
+                }
+                if !c.options.sound || c.sound.is_some() { break }
+                if sound_of(coding) is .Some(track) {
+                    c.sound_reception = Reception.new(track.clock)
+                    c.sound = .Some(track)
+                    c.places[1].control = c.options.url.control(base, medium.control)
+                    c.other_sound = .None
+                    break
+                }
+                c.other_sound = .Some(coding.name.clone())
+            }
+        }
+    }
+    if c.video.is_none() { return .Some(.NoVideo(offer)) }
+    c.base = c.options.url.control(base, d.control)
+    .None
+}
+
+priv fn video_of(c: Coding) -> Option<VideoTrack> {
+    let codec: VideoCodec = match c.name { "H264" => .H264, "H265" | "HEVC" => .H265, _ => return .None }
+    let sets: Vec<Vec<u8>> = Vec.new()
+    for name in ["sprop-parameter-sets", "sprop-vps", "sprop-sps", "sprop-pps"] {
+        for unit in units_of(c, name) { if unit.len() > 0 { sets.push(unit.clone()) } }
+    }
+    .Some(VideoTrack { payload_type: c.payload_type, codec, sets })
+}
+
+priv fn law_of(name: str) -> Option<Law> {
+    match name { "PCMU" => .Some(.Mu), "PCMA" => .Some(.A), "L16" => .Some(.Linear), _ => .None }
+}
+
+priv fn sound_of(c: Coding) -> Option<SoundTrack> {
+    if c.clock < 4000 || c.clock > 192000 { return .None }
+    if c.name == "MPEG4-GENERIC" {
+        // Other modes than this one have headers of another shape.
+        let mode = field(c.parameters, "mode") ?? "AAC-hbr"
+        let config = match try std.enc.hex_decode_vec(field(c.parameters, "config") ?? "") {
+            .Ok(bytes) => bytes,
+            .Err(_) => return .None,
+        }
+        if !std.text.eq_ignore_ascii_case(mode, "AAC-hbr") || config.len() < 2 { return .None }
+        return .Some(SoundTrack { payload_type: c.payload_type, clock: c.clock, kind: .Aac(config) })
+    }
+    if c.channels != 1 { return .None }
+    let law = law_of(c.name)?
+    .Some(SoundTrack { payload_type: c.payload_type, clock: c.clock, kind: .Plain(law) })
+}
+
+/// Reads the answer to `SETUP`. False when the camera sends in another way than was asked for.
+priv fn Client.placed(mut c: Client, m: Message, s: Stream) -> bool {
+    if m.header("session") is .Some(value) {
+        let parts = value.split(";")
+        c.session = parts[0].trim().clone()
+        for part in parts {
+            if cut(part, '=') is .Some((name, number)) && std.text.eq_ignore_ascii_case(name, "timeout") {
+                let seconds = std.num.clamp(decimal(number) ?? 60, 4, 3600)
+                c.timeout_us = seconds * 1_000_000
+            }
+        }
+    }
+    let i = index_of(s)
+    let place = Place {
+        control: c.places[i].control.clone(), channel: (i * 2).to_u8(), report_channel: (i * 2 + 1).to_u8(), ready: true,
+    }
+    let transport = m.header("transport") ?? ""
+    let is_tcp = std.text.ascii_upper_str(transport).contains("TCP") || transport.contains("interleaved")
+    let wants_tcp = c.options.ports.is_none() || s == .Talk
+    if !transport.is_empty() && is_tcp != wants_tcp { return false }
+    for part in transport.split(";") {
+        let .Some((name, value)) = cut(part, '=') else { continue }
+        let .Some((first, second)) = range_of(value) else { continue }
+        if name == "interleaved" && second < 256 {
+            place.channel = first.to_u8()
+            place.report_channel = second.to_u8()
+        }
+        if name == "server_port" && first > 0 && second < 65536 {
+            place.server_ports = .Some((first.to_u16(), second.to_u16()))
+        }
+    }
+    c.places[i] = place
+    true
+}
+
+/// `4-5`, or `4` for the same.
+priv fn range_of(text: str) -> Option<(u64, u64)> {
+    if cut(text, '-') is .Some((first, second)) { return .Some((decimal(first)?, decimal(second)?)) }
+    let first = decimal(text)?
+    .Some((first, first.saturating_add(1)))
+}

@@ -1,0 +1,13 @@
+namespace example
+
+fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = b"RTSP/1.0 200 OK\r\nCSeq: 3\r\n\r\n"
+    match rtsp.next_piece(bytes, 0) {
+        .Message { message, .. } => {
+            if message.header("CSeq") is .Some(seq) {
+                std.sys.Stdio.write_out("${message.first} (CSeq $seq)\n")?
+            }
+        }
+        _ => {}
+    }
+}

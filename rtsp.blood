@@ -1,0 +1,71 @@
+/// An RTSP client and message parser without sockets.
+namespace rtsp
+
+pub const DEFAULT_PORT: u16 = 554
+/// How we name ourselves to a camera.
+pub const AGENT: str = "rtsp.blood"
+
+/// Which of the media of a session.
+@derive(Copy, Eq, Show)
+pub enum Stream {
+    Video
+    Sound
+    /// Sound from us to the camera.
+    Talk
+}
+
+/// Why a session cannot go on.
+@derive(Eq, Show)
+pub enum Failure {
+    /// The camera wants a user name and password, and none are set.
+    LoginNeeded
+    /// The camera refused the user name and password.
+    LoginRefused
+    /// The path of the address does not exist on the camera.
+    NotFound
+    /// The camera sends no picture, or one of another kind. Holds what it offers.
+    NoVideo(str)
+    /// The camera cannot send in the way that was asked for (TCP or UDP).
+    Transport
+    Status(u32)
+    /// What came is not RTSP.
+    Garbage
+    /// No answer within the time limit.
+    Timeout
+    /// The camera ended the stream.
+    Ended
+}
+
+/// A word for programs.
+pub fn Failure.code(f: Failure) -> str {
+    match f {
+        .LoginNeeded => "login_needed"
+        .LoginRefused => "login_refused"
+        .NotFound => "not_found"
+        .NoVideo(_) => "no_video"
+        .Transport => "transport"
+        .Status(_) => "camera_error"
+        .Garbage => "not_rtsp"
+        .Timeout => "timeout"
+        .Ended => "ended"
+    }
+}
+
+/// A sentence for people.
+pub fn Failure.message(f: Failure) -> str {
+    match f {
+        .LoginNeeded => "The camera asks for a user name and password."
+        .LoginRefused => "The camera refuses the user name or password."
+        .NotFound => "The camera does not know this stream path."
+        .NoVideo(offer) => if offer.is_empty() {
+            "The camera offers no video on this path."
+        } else {
+            "The camera sends ${offer}. Set this stream to H.264 or H.265 on the camera."
+        }
+        .Transport => "The camera cannot send over this transport (TCP or UDP)."
+        .Status(status) => "The camera answers with error ${status}."
+        .Garbage => "What answers at this address does not speak RTSP."
+        .Timeout => "The camera does not answer."
+        .Ended => "The camera ended the stream."
+    }
+}

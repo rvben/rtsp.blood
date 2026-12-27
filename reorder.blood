@@ -1,0 +1,67 @@
+/// Puts UDP packets back in order.
+namespace rtsp
+
+/// How many packets are kept while one is missing, and how long.
+priv const MAX_WAITING: u64 = 256
+priv const MAX_WAIT_US: u64 = 60_000
+
+pub struct Datagram {
+    pub header: RtpHeader
+    pub arrival_us: u64
+    pub bytes: Vec<u8>
+}
+
+pub struct Reorder {
+    priv next: Option<u16> = .None
+    /// In the order of their numbers.
+    priv waiting: Vec<Datagram> = []
+}
+
+pub fn Reorder.new() -> Reorder { Reorder {} }
+
+/// Takes a packet and adds to `out` what is in turn.
+pub fn Reorder.push(mut r: Reorder, move d: Datagram, now_us: u64, mut out: Vec<Datagram>) {
+    let sequence = d.header.sequence
+    let next = r.next ?? sequence
+    r.next = .Some(next)
+    let ahead = sequence.wrapping_sub(next)
+    if ahead >= 32768 {
+        // Late or double. A camera that began anew is far away from where it was.
+        if ahead > 65535 - 1000 { return }
+        r.release_all(mut out)
+        r.next = .Some(sequence)
+    }
+    let i = r.waiting.len()
+    while i > 0 {
+        let other = r.waiting[i - 1].header.sequence
+        if other == sequence { return }
+        if sequence.wrapping_sub(other) < 32768 { break }
+        i -= 1
+    }
+    if (try r.waiting.insert(i, d)).is_err() { return }
+    r.release(now_us, mut out)
+}
+
+/// Gives up on what is missing for too long.
+pub fn Reorder.release(mut r: Reorder, now_us: u64, mut out: Vec<Datagram>) {
+    let count: u64 = 0
+    while count < r.waiting.len() {
+        let first = r.waiting[count].header.sequence
+        let is_next = r.next == .Some(first)
+        let is_old = r.waiting.len() - count > MAX_WAITING || now_us > r.waiting[count].arrival_us + MAX_WAIT_US
+        if !is_next && !is_old { break }
+        r.next = .Some(first.wrapping_add(1))
+        count += 1
+    }
+    for _ in 0..count {
+        match try r.waiting.remove(0) {
+            .Ok(packet) => out.push(move packet),
+            .Err(_) => return,
+        }
+    }
+}
+
+priv fn Reorder.release_all(mut r: Reorder, mut out: Vec<Datagram>) {
+    let ready = std.mem.replace(mut r.waiting, [])
+    for d in move ready { out.push(d) }
+}

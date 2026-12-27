@@ -1,0 +1,137 @@
+/// The address of a stream.
+namespace rtsp
+
+@derive(Eq)
+pub struct Url {
+    /// Without the brackets of an IPv6 address.
+    pub host: str
+    pub port: u16
+    pub username: str
+    pub password: str
+    /// From the slash on, with the query.
+    pub path: str
+}
+
+/// `.None` when `text` is not an `rtsp://` address.
+pub fn Url.parse(text: str) -> Option<Url> {
+    let trimmed = text.trim()
+    if trimmed.len() < 8 || !is_rtsp(trimmed) { return .None }
+    let rest = trimmed[7..trimmed.len()].clone()
+    for i in 0..rest.len() {
+        if rest.byte(i) <= ' ' || rest.byte(i) == 127 { return .None }
+    }
+    // A password may hold an unescaped `@`, so the last one before the path counts.
+    let end = rest.len()
+    for i in 0..rest.len() {
+        if rest.byte(i) == '/' || rest.byte(i) == '?' {
+            end = i
+            break
+        }
+    }
+    let authority = rest[0..end].clone()
+    let path = rest[end..rest.len()].clone()
+    let username = ""
+    let password = ""
+    let place = authority.clone()
+    if last_of(authority, '@') is .Some(at) {
+        place = authority[at + 1..authority.len()].clone()
+        let login = authority[0..at].clone()
+        if first_of(login, ':') is .Some(colon) {
+            username = unescape(login[0..colon])
+            password = unescape(login[colon + 1..login.len()])
+        } else {
+            username = unescape(login)
+        }
+    }
+    let host = place.clone()
+    let port = DEFAULT_PORT
+    let after_host = ""
+    if place.starts_with("[") {
+        let close = first_of(place, ']')?
+        host = place[1..close].clone()
+        after_host = place[close + 1..place.len()].clone()
+    } else if last_of(place, ':') is .Some(colon) {
+        host = place[0..colon].clone()
+        after_host = place[colon..place.len()].clone()
+    }
+    if !after_host.is_empty() {
+        if !after_host.starts_with(":") { return .None }
+        if after_host.len() > 1 {
+            let number = decimal(after_host[1..after_host.len()])?
+            if number == 0 || number > 65535 { return .None }
+            port = number.to_u16()
+        }
+    }
+    if host.is_empty() { return .None }
+    .Some(Url { host, port, username, password, path })
+}
+
+/// The address without user name and password, as it goes to the camera.
+pub fn Url.plain(u: Url) -> str { "rtsp://${u.place()}${u.path}" }
+
+/// The address for people and logs: without user name, password and query.
+pub fn Url.shown(u: Url) -> str {
+    let end = first_of(u.path, '?') ?? u.path.len()
+    "rtsp://${u.place()}${u.path[0..end]}"
+}
+
+priv fn Url.place(u: Url) -> str {
+    let host = if u.host.contains(":") { "[${u.host}]" } else { u.host.clone() }
+    if u.port == DEFAULT_PORT { host } else { "${host}:${u.port}" }
+}
+
+/// Where a medium with this `control` is, below `base`. Cameras behind NAT write their inner address, so
+/// host and port always come from `u`.
+fn Url.control(u: Url, base: str, control: str) -> str {
+    if control.is_empty() || control == "*" { return "rtsp://${u.place()}${path_of(base)}" }
+    if is_rtsp(control) { return "rtsp://${u.place()}${path_of(control)}" }
+    let start = path_of(base)
+    let slash = if start.ends_with("/") || control.starts_with("/") { "" } else { "/" }
+    "rtsp://${u.place()}${start}${slash}${control}"
+}
+
+priv fn is_rtsp(text: str) -> bool {
+    text.len() >= 7 && std.bytes.eq_ignore_ascii_case(std.bytes.of_str(text), 0, 7, "rtsp://")
+}
+
+/// The path and query of an address. A text that is not an address counts as a path.
+priv fn path_of(address: str) -> str {
+    if !is_rtsp(address) { return address.clone() }
+    let rest = address[7..address.len()].clone()
+    for i in 0..rest.len() {
+        if rest.byte(i) == '/' || rest.byte(i) == '?' { return rest[i..rest.len()].clone() }
+    }
+    ""
+}
+
+priv fn first_of(text: str, wanted: u8) -> Option<u64> {
+    for i in 0..text.len() {
+        if text.byte(i) == wanted { return .Some(i) }
+    }
+    .None
+}
+
+priv fn last_of(text: str, wanted: u8) -> Option<u64> {
+    for i in 0..text.len() {
+        let at = text.len() - 1 - i
+        if text.byte(at) == wanted { return .Some(at) }
+    }
+    .None
+}
+
+/// The two sides of the first `at`, trimmed.
+priv fn cut(text: str, at: u8) -> Option<(str, str)> {
+    let i = first_of(text, at)?
+    .Some((text[0..i].trim().clone(), text[i + 1..text.len()].trim().clone()))
+}
+
+priv fn decimal(text: str) -> Option<u64> {
+    let value: Option<u64> = try std.num.parse_u64(text)
+    value
+}
+
+priv fn unescape(text: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, text)
+    out
+}

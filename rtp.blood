@@ -1,0 +1,54 @@
+namespace rtsp
+
+@derive(Copy, Eq, Show)
+pub enum VideoCodec {
+    H264
+    H265
+}
+
+@derive(Copy, Eq, Show)
+pub struct RtpHeader {
+    pub marker: bool
+    pub payload_type: u8
+    pub sequence: u16
+    pub time: u32
+    pub ssrc: u32
+    /// Where the payload lies in the packet.
+    pub from: u64
+    pub to: u64
+}
+
+/// `.None` when `packet` is not a complete RTP packet of version 2.
+pub fn RtpHeader.parse(packet: [u8]) -> Option<RtpHeader> {
+    let r = std.bytes.Reader.new(packet)
+    let first = r.u8()?.to_u32()
+    let second = r.u8()?
+    let sequence = r.u16_be()?
+    let time = r.u32_be()?
+    let ssrc = r.u32_be()?
+    if first >> 6 != 2 { return .None }
+    r.skip((first & 15).to_u64() * 4)?
+    if first & 16 != 0 {
+        r.skip(2)?
+        let words = r.u16_be()?.to_u64()
+        r.skip(words * 4)?
+    }
+    let from = r.pos()
+    let to = packet.len()
+    if first & 32 != 0 {
+        let padding = packet[to - 1].to_u64()
+        if padding == 0 || padding > to - from { return .None }
+        to -= padding
+    }
+    .Some(RtpHeader { marker: second & 128 != 0, payload_type: second & 127, sequence, time, ssrc, from, to })
+}
+
+@derive(Copy, Eq, Show)
+pub enum Law {
+    /// PCMU
+    Mu
+    /// PCMA
+    A
+    /// L16, big-endian
+    Linear
+}

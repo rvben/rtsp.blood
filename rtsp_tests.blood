@@ -1,0 +1,432 @@
+/// A camera played by the test, and the vectors of the standards.
+namespace rtsp
+
+test "addresses with logins, ports and odd passwords" {
+    let u = Url.parse("rtsp://admin:p%40ss@192.0.2.10:8554/cam/realmonitor?channel=1&subtype=0").get()?
+    assert u.host == "192.0.2.10" && u.port == 8554 && u.username == "admin" && u.password == "p@ss"
+    assert u.plain() == "rtsp://192.0.2.10:8554/cam/realmonitor?channel=1&subtype=0"
+    assert u.shown() == "rtsp://192.0.2.10:8554/cam/realmonitor"
+    let raw = Url.parse("RTSP://user:a@b@camera.example/live").get()?
+    assert raw.host == "camera.example" && raw.port == 554 && raw.password == "a@b" && raw.path == "/live"
+    let v6 = Url.parse("rtsp://[2001:db8::7]:554/s0").get()?
+    assert v6.host == "2001:db8::7" && v6.plain() == "rtsp://[2001:db8::7]/s0"
+    for bad in ["", "http://192.0.2.10/", "rtsp://", "rtsp://:554/", "rtsp://h:99999/", "rtsp://h/a\r\nX: y", "rtsp://[::1", "rtsp:/é/"] {
+        assert Url.parse(bad).is_none()
+    }
+}
+
+test "control addresses keep the host that we connected to" {
+    let u = Url.parse("rtsp://192.0.2.10:8554/cam?channel=1").get()?
+    assert u.control("rtsp://10.example/cam?channel=1/", "trackID=0") == "rtsp://192.0.2.10:8554/cam?channel=1/trackID=0"
+    assert u.control("rtsp://192.0.2.10:8554/live", "track1") == "rtsp://192.0.2.10:8554/live/track1"
+    assert u.control("rtsp://x/live/", "rtsp://inner:554/live/track2") == "rtsp://192.0.2.10:8554/live/track2"
+    assert u.control("rtsp://x/live/", "*") == "rtsp://192.0.2.10:8554/live/"
+}
+
+priv fn login_with(challenge: str, password: str, cnonce: str) -> Login {
+    Login {
+        challenge: Challenge.parse(challenge) ?? Challenge {
+            scheme: .Basic, realm: "", nonce: "", opaque: .None, qop: false, stale: false,
+        }, username: "Mufasa", password: password.clone(), cnonce: cnonce.clone(),
+    }
+}
+
+test "digest logins give the answers of RFC 2617 and RFC 7616" {
+    let old = login_with(
+        "Digest realm=\"testrealm@host.com\", qop=\"auth,auth-int\", nonce=\"dcd98b7102dd2f0e8b11d0f600bfb0c093\", opaque=\"5ccc069c403ebaf9f0171e9517f40e41\"",
+        "Circle Of Life", "0a4f113b",
+    )
+    let answer = old.answer(1, "GET", "/dir/index.html")
+    assert answer.contains("response=\"6629fae49393a05397450978507c4ef1\"")
+    assert answer.contains("opaque=\"5ccc069c403ebaf9f0171e9517f40e41\"") && answer.contains("nc=00000001")
+    let new = login_with(
+        "Digest realm=\"http-auth@example.org\", qop=\"auth\", algorithm=SHA-256, nonce=\"7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v\"",
+        "Circle of Life", "f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ",
+    )
+    assert new.answer(1, "GET", "/dir/index.html").contains(
+        "response=\"753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1\"",
+    )
+    assert is_login_right(answer, "GET", "Mufasa", "Circle Of Life", "testrealm@host.com", "dcd98b7102dd2f0e8b11d0f600bfb0c093")
+    assert !is_login_right(answer, "GET", "Mufasa", "circle of life", "testrealm@host.com", "dcd98b7102dd2f0e8b11d0f600bfb0c093")
+    assert !is_login_right(answer, "GET", "Mufasa", "Circle Of Life", "testrealm@host.com", "another")
+}
+
+test "a line break in a password or a realm cannot add a header" {
+    let l = login_with("Digest realm=\"a\\\"b\", nonce=\"n\"", "p", "c")
+    l.username = "x\r\nEvil: 1"
+    let answer = l.answer(1, "GET", "/")
+    assert !answer.contains("\n") && answer.contains("realm=\"a\\\"b\"")
+}
+
+/// The answers of a camera to whatever is in `output`.
+priv struct Camera {
+    password: Option<str> = .None
+    sdp: str
+    /// Adds these bytes to the answer to `PLAY`.
+    after_play: Vec<u8> = []
+    transport: str = "RTP/AVP/TCP;unicast;interleaved=0-1;ssrc=1"
+    seen: Vec<str> = []
+}
+
+priv const NONCE: str = "9f2c"
+
+priv fn Camera.answer(mut camera: Camera, mut c: Client) {
+    let asked = std.mem.replace(mut c.output, std.bytes.Bytes.new())
+    let at: u64 = 0
+    while true {
+        match next_piece(asked.view_of(), at) {
+            .Message { message, to } => {
+                at = to
+                let method = (cut(message.first, ' ') ?? ("", "")).0
+                camera.seen.push(message.first.clone())
+                let number = message.header("cseq") ?? ""
+                if camera.password is .Some(password) {
+                    let login = message.header("authorization") ?? ""
+                    if !is_login_right(login, method, "admin", password, "cam", NONCE) {
+                        c.input.push_str("RTSP/1.0 401 Unauthorized\r\nCSeq: ${number}\r\nWWW-Authenticate: Basic realm=\"cam\"\r\nWWW-Authenticate: Digest realm=\"cam\", nonce=\"${NONCE}\"\r\n\r\n")
+                        continue
+                    }
+                }
+                let headers = ""
+                let body = ""
+                match method {
+                    "OPTIONS" => headers = "Public: OPTIONS, DESCRIBE, SETUP, PLAY, GET_PARAMETER\r\n"
+                    "DESCRIBE" => {
+                        body = camera.sdp.clone()
+                        headers = "Content-Base: rtsp://camera.example/live/\r\nContent-Length: ${body.len()}\r\n"
+                    }
+                    "SETUP" => headers = "Transport: ${camera.transport}\r\nSession: 42;timeout=20\r\n"
+                    _ => {}
+                }
+                c.input.push_str("RTSP/1.0 200 OK\r\nCSeq: ${number}\r\n${headers}\r\n${body}")
+                if method == "PLAY" { c.input.push_bytes(camera.after_play) }
+            }
+            .Packet { channel: _, from: _, to } => at = to
+            _ => return
+        }
+    }
+}
+
+priv const SDP: str = "v=0\r\no=- 1 1 IN IP4 192.0.2.10\r\ns=x\r\nt=0 0\r\na=control:*\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=1;profile-level-id=64001F;sprop-parameter-sets=Z2QAH6zZQFAFuwFqAgICgAAAAwCAAAAeB4wYyw==,aOvjyyLA\r\na=control:trackID=0\r\nm=audio 0 RTP/AVP 97\r\na=rtpmap:97 MPEG4-GENERIC/16000/1\r\na=fmtp:97 streamtype=5; mode=AAC-hbr; config=1408; SizeLength=13; IndexLength=3; IndexDeltaLength=3\r\na=control:trackID=1\r\n"
+
+priv fn client(password: str, sound: bool) -> Client fails { std.NotFound } {
+    let url = Url.parse("rtsp://admin@192.0.2.10/live").get()?
+    url.password = password.clone()
+    Client.new(Options { url, sound, talk: false, ports: .None, nonce: "abc", ssrc: 7 }, 0)
+}
+
+/// Lets both talk until nothing more happens. Gives what came, in words.
+priv fn converse(mut camera: Camera, mut c: Client) -> str {
+    let log = ""
+    for _ in 0..40 {
+        camera.answer(mut c)
+        while true {
+            match c.next(1_000_000) {
+                .More => break
+                .Prepared => log.push("prepared ")
+                .Playing => log.push("playing ")
+                .Packet { stream, from, to } => log.push("${if stream == .Video { "video" } else { "sound" }}:${to - from} ")
+                .Failed(f) => {
+                    log.push(f.code())
+                    return log
+                }
+            }
+        }
+        if c.output.is_empty() { break }
+    }
+    log
+}
+
+/// An RTP packet as it travels in the connection.
+priv fn packet(channel: u8, sequence: u16, size: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('$')
+    out.push_byte(channel)
+    out.push_u16_be((size + 12).to_u16())
+    out.push_byte(0x80)
+    out.push_byte(96)
+    out.push_u16_be(sequence)
+    out.push_u32_be(90000)
+    out.push_u32_be(5)
+    for i in 0..size { out.push_byte((i * 7).to_u8()) }
+    out.into_vec()
+}
+
+test "a session from the first question to the first packets" {
+    let camera = Camera { password: .Some("s\"3"), sdp: SDP }
+    for p in [packet(0, 9, 100), packet(2, 1, 20), packet(0, 10, 30)] { camera.after_play.append_copy(p) }
+    let c = client("s\"3", true)?
+    assert converse(mut camera, mut c) == "prepared playing video:112 video:42 "
+    // The second SETUP was answered with the channels of the first, so sound has channel 0 as well and the
+    // packets of channel 2 belong to nobody.
+    assert camera.seen.len() == 6
+    assert camera.seen[2] == "DESCRIBE rtsp://192.0.2.10/live RTSP/1.0"
+    assert camera.seen[3] == "SETUP rtsp://192.0.2.10/live/trackID=0 RTSP/1.0"
+    assert camera.seen[4] == "SETUP rtsp://192.0.2.10/live/trackID=1 RTSP/1.0"
+    assert camera.seen[5] == "PLAY rtsp://192.0.2.10/live/ RTSP/1.0"
+    assert match c.video { .Some(track) => track.payload_type == 96 && track.codec == .H264 && track.sets.len() == 2 && track.sets[0][0] == 0x67 && track.sets[1][0] == 0x68, .None => false }
+}
+
+test "wrong and missing passwords are told apart" {
+    let camera = Camera { password: .Some("right"), sdp: SDP }
+    let c = client("wrong", true)?
+    assert converse(mut camera, mut c) == "login_refused"
+    assert camera.seen.len() == 2
+    let url = Url.parse("rtsp://192.0.2.10/live").get()?
+    let bare = Client.new(Options { url, sound: true, talk: false, ports: .None, nonce: "abc", ssrc: 7 }, 0)
+    assert converse(mut camera, mut bare) == "login_needed"
+}
+
+test "a camera that sends something else is named" {
+    let camera = Camera { sdp: "v=0\r\nm=video 0 RTP/AVP 26\r\na=control:t\r\n" }
+    let c = client("", true)?
+    c.options.url.username = ""
+    for _ in 0..4 {
+        camera.answer(mut c)
+        match c.next(0) {
+            .Failed(f) => {
+                assert f == .NoVideo("JPEG") && f.message().contains("JPEG")
+                return
+            }
+            _ => {}
+        }
+    }
+    assert false
+}
+
+test "packets are found again after a camera miscounts one" {
+    let camera = Camera { sdp: SDP }
+    let c = client("", false)?
+    assert converse(mut camera, mut c) == "prepared playing "
+    let bytes = packet(0, 1, 200)
+    // Says 30 bytes less than it sends.
+    bytes[3] = bytes[3] - 30
+    c.input.push_bytes(bytes)
+    c.input.push_bytes(packet(0, 2, 50))
+    c.input.push_bytes(packet(0, 3, 60))
+    let log = ""
+    while true {
+        match c.next(0) {
+            .Packet { stream: _, from, to } => log.push("${to - from} ")
+            .More => break
+            .Failed(f) => {
+                log.push(f.code())
+                break
+            }
+            _ => {}
+        }
+    }
+    assert log == "182 62 72 "
+}
+
+test "signs of life and reports go out while a camera plays" {
+    let camera = Camera { sdp: SDP, after_play: packet(0, 9, 100) }
+    let c = client("", false)?
+    assert converse(mut camera, mut c) == "prepared playing video:112 "
+    assert c.tick(2_000_000).is_none() && c.output.is_empty()
+    assert c.tick(12_000_000).is_none()
+    let out = c.output.view_of()
+    assert out[0] == '$' && out[1] == 1 && out[3] == 32 && out[5] == 201
+    let rest = std.text.from_utf8_lossy(out[36..out.len()])
+    assert rest.starts_with("GET_PARAMETER rtsp://192.0.2.10/live/ RTSP/1.0") && rest.contains("Session: 42\r\n")
+    c.close()
+    assert std.text.from_utf8_lossy(c.output.view_of()).contains("TEARDOWN")
+}
+
+test "a camera that does not answer is given up" {
+    let c = client("", false)?
+    assert c.tick(9_000_000).is_none()
+    assert c.tick(11_000_000) == .Some(.Timeout)
+}
+
+test "lost packets are counted over the turn of the numbers" {
+    let r = Reception.new(90000)
+    let h = RtpHeader { marker: false, payload_type: 96, sequence: 65530, time: 0, ssrc: 1, from: 12, to: 20 }
+    for i in 0..20u64 {
+        if i == 3 || i == 9 { continue }
+        h.sequence = 65530u16.wrapping_add(i.to_u16())
+        r.note(h, i * 1000)
+    }
+    assert r.lost() == 2
+    let report = r.tell(7, 20_000).get()?
+    // Two of twenty is a tenth, 25 of 256; the highest number is 65530 + 19.
+    assert report[12] == 25 && report[15] == 2
+    assert report[16] == 0 && report[17] == 1 && report[18] == 0 && report[19] == 13
+    // One of the two still comes.
+    h.sequence = 65533
+    r.note(h, 30_000)
+    assert r.lost() == 1
+}
+
+test "datagrams come out in order, and what is missing holds up nothing for long" {
+    let r = Reorder {}
+    let out: Vec<Datagram> = []
+    let log = ""
+    for (sequence, now) in [
+        (65534u16, 0u64), (0u16, 1u64), (65535u16, 2u64), (0u16, 3u64), (3u16, 4u64), (2u16, 5u64), (4u16, 70_000u64),
+        (1u16, 70_001u64),
+    ] {
+        let header = RtpHeader { marker: false, payload_type: 96, sequence, time: 0, ssrc: 1, from: 12, to: 12 }
+        r.push(Datagram { header, arrival_us: now, bytes: [] }, now, mut out)
+        for d in out { log.push("${d.header.sequence} ") }
+        out.clear()
+        log.push("| ")
+    }
+    assert log == "65534 | | 65535 0 | | | | 2 3 4 | | "
+}
+
+test "no input ends the program" {
+    let r = std.rand.seeded(5)
+    let text = "RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: 4\r\nTransport: RTP/AVP/TCP;interleaved=0-1\r\nWWW-Authenticate: Digest realm=\"x\", nonce=\"y\"\r\nSession: 1;timeout=3\r\n\r\nabcd"
+    for _ in 0..3000 {
+        let c = client("x", true)?
+        let bytes = std.bytes.of_str(if r.below(2) == 0 { "${text}${SDP}" } else { "RTSP/1.0 200 OK\r\nContent-Length: ${SDP.len()}\r\n\r\n${SDP}" })
+        for _ in 0..r.below(6) {
+            let i = r.below(bytes.len())
+            bytes[i] = r.next().to_u8()
+        }
+        for _ in 0..4 {
+            c.input.push_bytes(bytes)
+            for _ in 0..20 {
+                match c.next(0) { .More | .Failed(_) => break, _ => {} }
+            }
+        }
+    }
+    for i in 0..3000u64 {
+        let noise = std.rand.stream_bytes(i, 60)
+        let reception = Reception.new(8000)
+        reception.hear(noise, 0)
+        let words = std.text.from_utf8_lossy(noise)
+        assert Description.parse("m=audio 0 RTP/AVP 0\na=${words}\na=rtpmap:0 ${words}\na=fmtp:0 ${words}").media.len() == 1
+        if Challenge.parse("Digest ${words}") is .Some(_) { assert words.contains("nonce") }
+    }
+}
+
+test "a huge number in the answer to SETUP does not end the program" {
+    for transport in ["RTP/AVP/TCP;unicast;interleaved=18446744073709551615", "RTP/AVP/TCP;interleaved=0-18446744073709551615;server_port=18446744073709551615"] {
+        let camera = Camera { sdp: SDP, transport: transport.clone() }
+        let c = client("", false)?
+        assert converse(mut camera, mut c) == "prepared playing "
+    }
+}
+
+test "a broken message that starts like an answer is passed over" {
+    for broken in ["RTSP/1.0 200 OK\r\nCSeq: \u{1}\r\n\r\n", "RTSP/1.0 200 OK\r\nContent-Length: nine\r\n\r\n", "RTSP/1.0 200 OK\r\nContent-Length: 999999999\r\n\r\n"] {
+        let camera = Camera { sdp: SDP }
+        let c = client("", false)?
+        assert converse(mut camera, mut c) == "prepared playing "
+        c.input.push_str(broken)
+        c.input.push_bytes(packet(0, 9, 100))
+        assert c.next(0) is .Packet { stream: _, from: _, to: _ }
+        assert c.next(0) is .More
+    }
+}
+
+test "a camera that asks and never reads does not fill the memory" {
+    let camera = Camera { sdp: SDP }
+    let c = client("", false)?
+    assert converse(mut camera, mut c) == "prepared playing "
+    for _ in 0..20000 {
+        c.input.push_str("A RTSP/1.0\n\n")
+        assert c.next(0) is .More
+    }
+    assert c.output.len() < 100_000
+    // Once it reads again, it is answered again.
+    c.output.clear()
+    c.input.push_str("OPTIONS * RTSP/1.0\r\nCSeq: 7\r\n\r\n")
+    assert c.next(0) is .More
+    assert c.output.len() > 0
+}
+
+/// Changes a few bytes, or doubles or cuts out a part.
+priv fn spoil(mut r: std.rand.Rng, bytes: std.bytes.Bytes) -> std.bytes.Bytes {
+    let out = bytes.view_of().to_vec()
+    for _ in 0..r.below(4) {
+        if out.is_empty() { break }
+        let i = r.below(out.len())
+        match r.below(5) {
+            0 => out[i] = r.next().to_u8()
+            1 => out[i] = [0u8, 10, 13, 32, 34, 36, 44, 45, 47, 48, 57, 58, 59, 61][r.below(14)]
+            2 => out.truncate(i)
+            3 => {
+                let rest = out.view_of()[i..out.len()].to_vec()
+                for b in rest { out.push(b) }
+            }
+            _ => {
+                for _ in 0..1 + r.below(20) { out.push('9') }
+            }
+        }
+    }
+    let spoiled = std.bytes.Bytes.new()
+    spoiled.push_bytes(out.view_of())
+    spoiled
+}
+
+test "a spoiled session never ends the program or stands still" {
+    let r = std.rand.seeded(41)
+    let played = 0u64
+    for round in 0..1500 {
+        let camera = Camera { password: if round % 2 == 0 { .Some("s3") } else { .None }, sdp: SDP }
+        let c = client("s3", true)?
+        let now = 1_000_000u64
+        // The answers of the handshake, some of them spoiled.
+        for _ in 0..12 {
+            camera.answer(mut c)
+            if r.below(3) == 0 { { let was = c.input.clone(); c.input = spoil(mut r, was) } }
+            for _ in 0..50 {
+                match c.next(now) { .More | .Failed(_) => break, _ => {} }
+            }
+            if c.output.is_empty() { break }
+        }
+        if c.is_playing() { played += 1 }
+        // Then what a playing camera sends, spoiled and in pieces of any size.
+        let stream = std.bytes.Bytes.new()
+        for i in 0..6u16 {
+            stream.push_bytes(packet((r.below(4)).to_u8(), i, r.below(40)))
+            if r.below(3) == 0 { stream.push_str("RTSP/1.0 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"cam\", nonce=\"b\", stale=true\r\n\r\n") }
+            if r.below(3) == 0 { stream.push_str("ANNOUNCE rtsp://x RTSP/1.0\r\nCSeq: 3\r\nContent-Length: 3\r\n\r\nabc") }
+        }
+        let sent = spoil(mut r, stream)
+        let at = 0u64
+        while at < sent.len() {
+            let size = std.num.min(1 + r.below(120), sent.len() - at)
+            c.input.push_bytes(sent.view_range(at, at + size))
+            at += size
+            let steps = 0u64
+            loop {
+                match c.next(now) { .More | .Failed(_) => break, _ => {} }
+                steps += 1
+                assert steps < 100_000
+            }
+            now += r.below(20_000_000)
+            let _ = c.tick(now)
+        }
+        c.close()
+    }
+    assert played > 300
+    // Reports and reordering with numbers of any kind.
+    let reception = Reception.new(90000)
+    let order = Reorder.new()
+    let out: Vec<Datagram> = []
+    let sequence = 0u16
+    let now = 0u64
+    for _ in 0..100_000 {
+        sequence = match r.below(20) { 0 => r.next().to_u16(), 1 => sequence.wrapping_sub(3), _ => sequence.wrapping_add(1) }
+        now += r.below(30_000)
+        let header = RtpHeader {
+            marker: false, payload_type: 96, sequence, time: r.next().to_u32(),
+            ssrc: if r.below(100) == 0 { r.next().to_u32() } else { 5 }, from: 0, to: 0,
+        }
+        reception.note(header, now)
+        order.push(Datagram { header, arrival_us: now, bytes: [] }, now, mut out)
+        order.release(now, mut out)
+        out.clear()
+        if r.below(100) == 0 {
+            let report = std.rand.stream_bytes(now, 8 + r.below(60))
+            report[0] = 0x80
+            if r.below(2) == 0 { report[1] = 200; report[2] = 0; report[3] = r.below(12).to_u8() }
+            reception.hear(report, now)
+            let _ = reception.tell(7, now)
+        }
+    }
+}

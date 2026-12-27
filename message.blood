@@ -1,0 +1,100 @@
+/// Requests and answers as text, and the packets between them on the same connection.
+namespace rtsp
+
+/// Longest first line with headers, and longest body, that are taken.
+priv const MAX_HEAD: u64 = 16384
+priv const MAX_BODY: u64 = 262144
+
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+pub struct Message {
+    /// `RTSP/1.0 200 OK` or `PLAY rtsp://camera/ RTSP/1.0`.
+    pub first: str
+    pub headers: Vec<Header>
+    pub body: Vec<u8>
+}
+
+/// The value of the first header with this name.
+pub fn Message.header(m: Message, name: str) -> Option<str> {
+    for h in m.headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) { return .Some(h.value.clone()) }
+    }
+    .None
+}
+
+/// The status of an answer; `.None` for a request.
+pub fn Message.status(m: Message) -> Option<u32> {
+    if !m.first.starts_with("RTSP/") { return .None }
+    let (_, rest) = cut(m.first, ' ')?
+    let digits = match cut(rest, ' ') { .Some((number, _)) => number, .None => rest }
+    let status = decimal(digits)?
+    if status < 100 || status > 999 { return .None }
+    .Some(status.to_u32())
+}
+
+/// What the start of the input is.
+pub enum Piece {
+    /// Nothing whole yet.
+    More
+    /// A packet in the connection: its channel, and where its content lies in the input.
+    Packet { channel: u8, from: u64, to: u64 }
+    /// A message, and where the input goes on.
+    Message { message: Message, to: u64 }
+    /// Neither. Skip a byte and look again.
+    Garbage
+}
+
+/// The piece that starts at `at`.
+pub fn next_piece(input: [u8], at: u64) -> Piece requires at <= input.len() {
+    let left = input.len() - at
+    if left == 0 { return .More }
+    if input[at] == '$' {
+        if left < 4 { return .More }
+        let len = input[at + 2].to_u64() * 256 + input[at + 3].to_u64()
+        if left < 4 + len { return .More }
+        return .Packet { channel: input[at + 1], from: at + 4, to: at + 4 + len }
+    }
+    if input[at] < 'A' || input[at] > 'Z' { return .Garbage }
+    // The end of the head is an empty line. Some cameras end lines with a bare line feed.
+    let limit = std.num.min(input.len(), at + MAX_HEAD)
+    let line = at
+    let lines: Vec<str> = []
+    let i = at
+    while i < limit {
+        let byte = input[i]
+        if byte == '\n' {
+            let end = if i > line && input[i - 1] == '\r' { i - 1 } else { i }
+            if end == line {
+                return with_body(input, lines, i + 1)
+            }
+            lines.push(std.text.from_utf8_lossy(input[line..end]))
+            line = i + 1
+        } else if byte < ' ' && byte != '\r' && byte != '\t' {
+            return .Garbage
+        }
+        i += 1
+    }
+    if left >= MAX_HEAD { .Garbage } else { .More }
+}
+
+priv fn with_body(input: [u8], lines: [str], from: u64) -> Piece {
+    let headers: Vec<Header> = []
+    for i in 1..lines.len() {
+        if cut(lines[i], ':') is .Some((name, value)) { headers.push(Header { name, value }) }
+    }
+    let first = if lines.is_empty() { "" } else { lines[0].clone() }
+    if !first.contains("RTSP/") { return .Garbage }
+    let message = Message { first, headers, body: [] }
+    let len: u64 = 0
+    if message.header("content-length") is .Some(text) {
+        let .Some(number) = decimal(text) else { return .Garbage }
+        if number > MAX_BODY { return .Garbage }
+        len = number
+    }
+    if input.len() - from < len { return .More }
+    message.body = input[from..from + len].to_vec()
+    .Message { message, to: from + len }
+}

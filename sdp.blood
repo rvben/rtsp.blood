@@ -1,0 +1,138 @@
+/// The description of a session (RFC 4566), as cameras write it.
+namespace rtsp
+
+@derive(Copy, Eq, Show)
+pub enum Direction {
+    /// The camera sends.
+    Send
+    /// The camera receives.
+    Receive
+}
+
+/// One way in which a medium can be sent.
+pub struct Coding {
+    pub payload_type: u8
+    /// In upper case: `H264`, `MPEG4-GENERIC`, `PCMU`.
+    pub name: str
+    pub clock: u32
+    pub channels: u32
+    pub parameters: Vec<Header>
+}
+
+pub struct Medium {
+    /// `video`, `audio` or `application`.
+    pub kind: str
+    pub codings: Vec<Coding>
+    pub control: str
+    pub direction: Direction
+}
+
+pub struct Description {
+    /// The control attribute of the whole session.
+    pub control: str
+    pub media: Vec<Medium>
+}
+
+pub fn Description.parse(text: str) -> Description {
+    let out = Description { control: "", media: [] }
+    let direction: Direction = .Send
+    for raw in text.lines() {
+        let line = raw.trim().clone()
+        if line.len() < 2 || line.byte(1) != '=' { continue }
+        let kind = line.byte(0)
+        let value = line[2..line.len()].clone()
+        if kind == 'm' {
+            if out.media.len() == 16 { break }
+            out.media.push(medium_of(value, direction))
+        } else if kind == 'a' {
+            let (name, content) = cut(value, ':') ?? (value.clone(), "")
+            let count = out.media.len()
+            if count == 0 {
+                if name == "control" { out.control = content.clone() }
+                if name == "recvonly" { direction = .Send }
+                continue
+            }
+            attribute(mut out.media[count - 1], name, content)
+        }
+    }
+    out
+}
+
+priv fn medium_of(line: str, direction: Direction) -> Medium {
+    let words = line.split(" ")
+    let codings: Vec<Coding> = []
+    for i in 3..std.num.max(words.len(), 3) {
+        let .Some(number) = decimal(words[i]) else { continue }
+        if number < 128 { codings.push(well_known(number.to_u8())) }
+    }
+    Medium { kind: if words.is_empty() { "" } else { words[0].clone() }, codings, control: "", direction }
+}
+
+/// The payload types that need no `rtpmap` (RFC 3551).
+priv fn well_known(payload_type: u8) -> Coding {
+    let (name, clock, channels) = match payload_type {
+        0 => ("PCMU", 8000u32, 1u32)
+        8 => ("PCMA", 8000u32, 1u32)
+        9 => ("G722", 8000u32, 1u32)
+        10 => ("L16", 44100u32, 2u32)
+        11 => ("L16", 44100u32, 1u32)
+        14 => ("MPA", 90000u32, 1u32)
+        26 => ("JPEG", 90000u32, 1u32)
+        _ => ("", 0u32, 1u32)
+    }
+    Coding { payload_type, name, clock, channels, parameters: [] }
+}
+
+priv fn attribute(mut m: Medium, name: str, content: str) {
+    match name {
+        "control" => m.control = content.clone()
+        // ONVIF writes these from the point of view of the client: a talk channel is `sendonly`. Cameras
+        // without a talk channel may write the opposite, so this alone rules no medium out.
+        "sendonly" => m.direction = .Receive
+        "recvonly" | "sendrecv" => m.direction = .Send
+        "rtpmap" | "fmtp" => {
+            let .Some((number, rest)) = cut(content, ' ') else { return }
+            let .Some(payload_type) = decimal(number) else { return }
+            for i in 0..m.codings.len() {
+                if m.codings[i].payload_type.to_u64() != payload_type { continue }
+                if name == "rtpmap" { map_coding(mut m.codings[i], rest) } else { m.codings[i].parameters = parameters_of(rest) }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn map_coding(mut c: Coding, text: str) {
+    let parts = text.trim().split("/")
+    if parts.is_empty() { return }
+    c.name = std.text.ascii_upper_str(parts[0].trim())
+    c.clock = 0
+    c.channels = 1
+    if parts.len() > 1 && decimal(parts[1].trim()) is .Some(clock) { c.clock = std.num.min(clock, 1000000).to_u32() }
+    if parts.len() > 2 && decimal(parts[2].trim()) is .Some(channels) { c.channels = std.num.min(channels, 255).to_u32() }
+}
+
+priv fn parameters_of(text: str) -> Vec<Header> {
+    let out: Vec<Header> = []
+    for part in text.split(";") {
+        if cut(part, '=') is .Some((name, value)) { out.push(Header { name, value }) }
+    }
+    out
+}
+
+/// The NAL units in a parameter such as `sprop-parameter-sets`: base64, with commas between them.
+priv fn units_of(c: Coding, name: str) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for part in (field(c.parameters, name) ?? "").split(",") {
+        let unit = decoded(part.trim())
+        if !unit.is_empty() { out.push(unit) }
+    }
+    out
+}
+
+priv fn decoded(text: str) -> Vec<u8> {
+    // Some cameras leave out the padding or write one `=` too many.
+    let bare = text.clone()
+    while bare.ends_with("=") { bare = bare[0..bare.len() - 1].clone() }
+    std.enc.base64_decode_vec(bare, std.enc.Base64.StandardNoPad) ?? []
+}

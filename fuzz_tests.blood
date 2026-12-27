@@ -1,0 +1,225 @@
+/// Changed copies of what a camera sends, with a fixed seed. Nothing here may trap or grow without bound.
+namespace rtsp
+
+priv struct Mangler { state: u64 }
+
+/// A number below `bound`.
+@overflow(wrap) priv fn Mangler.below(mut m: Mangler, bound: u64) -> u64 {
+    m.state = m.state * 6364136223846793005 + 1442695040888963407
+    (m.state >> 33) % std.num.max(bound, 1)
+}
+
+priv const TELLING: [str; 14] = [
+    "0", "1", "-1", "255", "256", "65535", "65536", "4294967295", "4294967296", "18446744073709551615",
+    "18446744073709551616", "\r\n", ",", "=",
+]
+
+/// A changed copy of `seed`: flipped bits, telling values, cut, repeated and removed parts.
+priv fn Mangler.change(mut m: Mangler, seed: [u8]) -> Vec<u8> {
+    let out = seed.to_vec()
+    for _ in 0..1 + m.below(4) {
+        if out.is_empty() { out.push(m.below(256).to_u8()) }
+        let at = m.below(out.len())
+        match m.below(9) {
+            0 => out[at] = out[at] ^ (1u64 << m.below(8)).to_u8()
+            1 => out[at] = [0u8, 1, 10, 13, '$', '"', 128, 255][m.below(8)]
+            2 => {
+                let fill = [0u8, 255, '9'][m.below(3)]
+                for i in at..std.num.min(at + 1 + m.below(8), out.len()) { out[i] = fill }
+            }
+            3 => out.truncate(at)
+            4 => { for i in at..std.num.min(at + 1 + m.below(64), out.len()) { out.push(out[i]) } }
+            5 => {
+                let next: Vec<u8> = out.view_of()[0..at].to_vec()
+                for i in std.num.min(at + 1 + m.below(16), out.len())..out.len() { next.push(out[i]) }
+                out = next
+            }
+            6 => { for i in at..std.num.min(at + 1 + m.below(16), out.len()) { out[i] = m.below(256).to_u8() } }
+            // A number or a separator in the place of one byte.
+            _ => {
+                let next: Vec<u8> = out.view_of()[0..at].to_vec()
+                for byte in std.bytes.of_str(TELLING[m.below(14)]) { next.push(byte) }
+                for i in at + 1..out.len() { next.push(out[i]) }
+                out = next
+            }
+        }
+    }
+    out
+}
+
+priv fn Mangler.text(mut m: Mangler, seed: str) -> str {
+    let changed = m.change(std.bytes.of_str(seed))
+    std.text.from_utf8_lossy(changed)
+}
+
+priv const FUZZ_SDP: str = "v=0\r\no=- 1 1 IN IP4 192.0.2.10\r\ns=x\r\nt=0 0\r\na=control:*\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=1;profile-level-id=64001F;sprop-parameter-sets=Z2QAH6zZQFAFuwFqAgICgAAAAwCAAAAeB4wYyw==,aOvjyyLA\r\na=control:trackID=0\r\nm=audio 0 RTP/AVP 97\r\na=rtpmap:97 MPEG4-GENERIC/16000/1\r\na=fmtp:97 streamtype=5; mode=AAC-hbr; config=1408; SizeLength=13; IndexLength=3; IndexDeltaLength=3\r\na=control:trackID=1\r\nm=audio 0 RTP/AVP 8 0\r\na=sendonly\r\na=control:trackID=2\r\nm=video 0 RTP/AVP 98\r\na=rtpmap:98 H265/90000\r\na=fmtp:98 sprop-vps=QAEMAf//AWAAAAMAkAAAAwAAAwB4lZgJ; sprop-sps=QgEBAWAAAAMAkAAAAwAAAwB4oAPAgBDnVZZWaSTK8BaAgAAAAwCAAAAMhA==; sprop-pps=RAHBcrRiQA==\r\n"
+
+priv const CHALLENGE: str = "Digest realm=\"cam \\\" one\", qop=\"auth,auth-int\", algorithm=SHA-256, nonce=\"7ypf/xlj9XXwfDPEoM4URrv\", opaque=\"5ccc069c403ebaf9f0171e9517f40e41\", stale=TRUE"
+
+/// Everything a camera says from the first answer to its first packets.
+priv fn transcript() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("RTSP/1.0 200 OK\r\nCSeq: 1\r\nPublic: OPTIONS, DESCRIBE, SETUP, PLAY, GET_PARAMETER\r\n\r\n")
+    out.push_str("RTSP/1.0 401 Unauthorized\r\nCSeq: 2\r\nWWW-Authenticate: Basic realm=\"cam\"\r\nWWW-Authenticate: ${CHALLENGE}\r\n\r\n")
+    out.push_str("RTSP/1.0 200 OK\r\nCSeq: 3\r\nContent-Base: rtsp://camera.example/live/\r\nContent-Type: application/sdp\r\nContent-Length: ${FUZZ_SDP.len()}\r\n\r\n${FUZZ_SDP}")
+    for n in 0u64..3 {
+        out.push_str("RTSP/1.0 200 OK\r\nCSeq: ${n + 4}\r\nTransport: RTP/AVP/TCP;unicast;interleaved=${n * 2}-${n * 2 + 1};server_port=5000-5001\r\nSession: 42;timeout=20\r\n\r\n")
+    }
+    out.push_str("RTSP/1.0 200 OK\r\nCSeq: 7\r\nRTP-Info: url=trackID=0;seq=1\r\n\r\n")
+    out.push_str("GET_PARAMETER rtsp://camera.example/ RTSP/1.0\r\nCSeq: 9\r\n\r\n")
+    for i in 0u64..12 {
+        // Pictures on channel 0, sound on 2, a report of the camera on 1.
+        let channel = [0u8, 0, 2, 1][i % 4]
+        let body = std.bytes.Bytes.new()
+        if channel == 1 {
+            body.push_bytes([0x80u8, 200, 0, 6])
+            for k in 0u64..24 { body.push_byte(k.to_u8()) }
+        } else {
+            body.push_byte(0x80)
+            body.push_byte(if channel == 0 { 0xe0 } else { 0xe1 })
+            body.push_u16_be(i.to_u16())
+            body.push_u32_be((i * 3000).to_u32())
+            body.push_u32_be(77)
+            if channel == 0 {
+                body.push_bytes([0x7cu8, if i % 2 == 0 { 0x85 } else { 0x45 }, 0x88])
+            } else {
+                body.push_bytes([0u8, 16, 0, 64])
+            }
+            for k in 0u64..8 { body.push_byte(k.to_u8()) }
+        }
+        out.push_byte('$')
+        out.push_byte(channel)
+        out.push_u16_be(body.len().to_u16())
+        out.push_bytes(body)
+    }
+    out.into_vec()
+}
+
+priv fn fuzz_client(mut m: Mangler) -> Option<Client> {
+    let url = Url.parse("rtsp://admin:secret@192.0.2.10/live")?
+    let ports: Option<(u16, u16)> = if m.below(4) == 0 { .Some((5000u16, 5002u16)) } else { .None }
+    .Some(Client.new(Options { url, sound: true, talk: m.below(2) == 0, ports, nonce: "abc", ssrc: 7 }, 0))
+}
+
+test "changed answers and packets of a camera" {
+    let seed = transcript()
+    let m = Mangler { state: 11 }
+    let played = 0u64
+    let packets = 0u64
+    for round in 0u64..1_500 {
+        // Most rounds keep most of the conversation whole, so that the later steps are reached.
+        let sent = if m.below(2) == 0 {
+            let from = m.below(seed.len())
+            let to = std.num.min(from + 1 + m.below(300), seed.len())
+            let part = m.change(seed.view_of()[from..to])
+            let all: Vec<u8> = seed.view_of()[0..from].to_vec()
+            for byte in part { all.push(byte) }
+            for i in to..seed.len() { all.push(seed[i]) }
+            all
+        } else {
+            m.change(seed)
+        }
+        let .Some(c) = fuzz_client(mut m) else { break }
+        let at = 0u64
+        let now = 0u64
+        let done = false
+        while !done && at < sent.len() {
+            let size = 1 + m.below(if m.below(8) == 0 { 8u64 } else { 700u64 })
+            let to = std.num.min(at + size, sent.len())
+            c.input.push_bytes(sent.view_of()[at..to])
+            at = to
+            now += m.below(2_000_000)
+            let steps = 0u64
+            loop {
+                // Every step takes at least one byte, or changes what is asked for.
+                steps += 1
+                assert steps <= sent.len() + 64
+                match c.next(now) {
+                    .More => break
+                    .Failed(f) => {
+                        assert !f.message().is_empty()
+                        done = true
+                        break
+                    }
+                    .Playing => played += 1
+                    .Prepared => {}
+                    .Packet { stream: _, from, to } => {
+                        assert from <= to && to <= c.input.len()
+                        packets += 1
+                    }
+                }
+            }
+            let _ = c.tick(now)
+            for s in [Stream.Video, Stream.Sound] {
+                let _ = c.tell(s, now)
+            }
+            assert c.output.len() < 1_000_000 && c.input.len() < 600_000
+            c.output.clear()
+        }
+        let _ = c.lost()
+        c.close()
+    }
+    assert played > 50 && packets > 50
+}
+
+test "changed session descriptions, addresses and logins" {
+    let m = Mangler { state: 12 }
+    let addresses = 0u64
+    let logins = 0u64
+    for round in 0u64..5_000 {
+        let text = m.text(FUZZ_SDP)
+        let d = Description.parse(text)
+        assert d.media.len() <= 16
+        for medium in d.media {
+            for coding in medium.codings {
+                let _ = video_of(coding)
+                let _ = sound_of(coding)
+            }
+        }
+        let address = m.text("rtsp://user:p%40ss@[2001:db8::7]:8554/cam/realmonitor?channel=1&subtype=0")
+        let plain = m.text("rtsp://admin@camera.example:554/a@b")
+        for a in [address, plain] {
+            if Url.parse(a) is .Some(u) {
+                addresses += 1
+                let _ = u.shown()
+                let _ = u.control(m.text("rtsp://camera.example/live/"), m.text("trackID=0"))
+                let _ = u.control(u.plain(), a)
+            }
+        }
+        if Challenge.parse(m.text(CHALLENGE)) is .Some(challenge) {
+            logins += 1
+            let login = Login { challenge, username: "admin", password: "secret", cnonce: "abc" }
+            let answer = login.answer(1, "PLAY", "rtsp://camera.example/live")
+            assert !answer.contains("\n")
+            let _ = is_login_right(m.text(answer), "PLAY", "admin", "secret", "cam", "n")
+        }
+    }
+    assert addresses > 100 && logins > 100
+}
+
+test "packets over UDP in any order" {
+    let m = Mangler { state: 13 }
+    let r = Reorder.new()
+    let reception = Reception.new(90000)
+    let out: Vec<Datagram> = []
+    let now = 0u64
+    let report: Vec<u8> = [0x80, 200, 0, 6]
+    for k in 0u64..24 { report.push(k.to_u8()) }
+    for round in 0u64..50_000 {
+        now += if m.below(100) == 0 { m.below(1u64 << 30) } else { m.below(5000) }
+        let sequence = if m.below(32) == 0 { m.below(65536) } else { (round + m.below(8)) % 65536 }
+        let header = RtpHeader {
+            marker: false, payload_type: 96, sequence: sequence.to_u16(), time: m.below(1u64 << 32).to_u32(),
+            ssrc: if m.below(64) == 0 { m.below(4).to_u32() } else { 1u32 }, from: 0, to: 0,
+        }
+        reception.note(header, now)
+        r.push(Datagram { header, arrival_us: now, bytes: [] }, now, mut out)
+        assert out.len() <= 600
+        out.clear()
+        if round % 16 == 0 {
+            reception.hear(m.change(report), now)
+            let _ = reception.tell(9, now)
+            let _ = reception.lost()
+        }
+    }
+}

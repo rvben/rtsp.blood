@@ -1,0 +1,115 @@
+/// What is received of a stream, and the reports about it that a camera expects (RFC 3550, 6.4).
+namespace rtsp
+
+pub struct Reception {
+    priv clock: u32
+    priv source: u32
+    priv started: bool
+    priv first: u64
+    /// Highest sequence number, with the turns of its 16 bits counted.
+    priv highest: u64
+    priv received: u64
+    priv expected_before: u64
+    priv received_before: u64
+    priv transit: i64
+    /// In sixteenths of a tick.
+    priv jitter: i64
+    /// Middle bits of the time in the last report of the camera, and when it came.
+    priv report: Option<(u32, u64)>
+}
+
+pub fn Reception.new(clock: u32) -> Reception {
+    Reception {
+        clock, source: 0, started: false, first: 0, highest: 0, received: 0, expected_before: 0, received_before: 0,
+        transit: 0, jitter: 0, report: .None,
+    }
+}
+
+/// How many packets are missing so far. One that comes late no longer counts.
+pub fn Reception.lost(r: Reception) -> u64 {
+    if !r.started { return 0 }
+    let expected = r.highest - r.first + 1
+    if expected > r.received { expected - r.received } else { 0 }
+}
+
+/// Counts a packet.
+pub fn Reception.note(mut r: Reception, h: RtpHeader, now_us: u64) {
+    let sequence = h.sequence.to_u64()
+    if !r.started || r.source != h.ssrc {
+        let lost = r.lost()
+        r.started = true
+        r.source = h.ssrc
+        // One turn ahead, so that a packet from before the first one does not go below 0. What was lost
+        // before a change of source stays counted.
+        r.first = sequence + 65536
+        r.highest = r.first
+        r.first -= std.num.min(lost, 65536)
+        r.received = 1
+        r.expected_before = 0
+        r.received_before = 0
+        r.jitter = 0
+        r.transit = transit_of(r.clock, h.time, now_us)
+        return
+    }
+    let step = h.sequence.wrapping_sub((r.highest & 65535).to_u16())
+    if step < 32768 { r.highest += step.to_u64() }
+    r.received += 1
+    let transit = transit_of(r.clock, h.time, now_us)
+    // Both are 32-bit clocks that wrap.
+    let change = transit.wrapping_sub(r.transit).to_i32().to_i64().abs()
+    r.transit = transit
+    r.jitter += change - (r.jitter + 8) / 16
+}
+
+priv fn transit_of(clock: u32, time: u32, now_us: u64) -> i64 {
+    let ticks = now_us / 1000 * clock.to_u64() / 1000
+    ticks.to_u32().wrapping_sub(time).to_i64()
+}
+
+/// Reads the reports that the camera sends.
+pub fn Reception.hear(mut r: Reception, packets: [u8], now_us: u64) {
+    let at: u64 = 0
+    while at + 8 <= packets.len() {
+        let input = std.bytes.Reader.new(packets[at..packets.len()])
+        let first = input.u8() ?? 0
+        let kind = input.u8() ?? 0
+        let len = (input.u16_be() ?? 0).to_u64() * 4 + 4
+        if first >> 6 != 2 || at + len > packets.len() { return }
+        if kind == 200 && len >= 28 {
+            input.skip(4)
+            let seconds = input.u32_be() ?? 0
+            let fraction = input.u32_be() ?? 0
+            r.report = .Some((((seconds & 65535) << 16) | (fraction >> 16), now_us))
+        }
+        at += len
+    }
+}
+
+/// A receiver report, or `.None` before the first packet.
+pub fn Reception.tell(mut r: Reception, own: u32, now_us: u64) -> Option<Vec<u8>> {
+    if !r.started { return .None }
+    let expected = r.highest - r.first + 1
+    let expected_since = expected - std.num.min(r.expected_before, expected)
+    let received_since = r.received - r.received_before
+    r.expected_before = expected
+    r.received_before = r.received
+    let fraction: u64 = if expected_since > received_since {
+        (expected_since - received_since) * 256 / expected_since
+    } else {
+        0
+    }
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_byte(0x81)
+    out.push_byte(201)
+    out.push_u16_be(7)
+    out.push_u32_be(own)
+    out.push_u32_be(r.source)
+    out.push_byte(std.num.min(fraction, 255).to_u8())
+    out.push_u24_be(std.num.min(r.lost(), 0x7fffff).to_u32())
+    out.push_u32_be((r.highest - 65536).to_u32())
+    out.push_u32_be((r.jitter / 16).to_u32())
+    let (time, since) = r.report ?? (0u32, now_us)
+    out.push_u32_be(time)
+    out.push_u32_be(((now_us - std.num.min(since, now_us)) * 65536 / 1000000).to_u32())
+    .Some(out.into_vec())
+}
