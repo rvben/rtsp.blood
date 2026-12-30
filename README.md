@@ -45,6 +45,18 @@ H.264 session description and interleaved RTP headers with an independent Python
 reader, then checks that truncating the last message is detected. Requires Python
 3.10+ and FFmpeg with libx264.
 
+## Try another compiler
+
+From the repository root, run the checks and [example](example/main.blood)
+with a specific Blood executable. Use an absolute path to the unpacked compiler.
+
+```sh
+make compat BLOOD=/path/to/blood
+```
+
+The target prints the compiler version, ignores workspace toolchain pins for this
+run and reruns the tests without cached verdicts.
+
 ## Related Blood libraries
 
 - [onvif.blood](https://github.com/rvben/onvif.blood) Discover cameras, request stream URLs and control pan, tilt and zoom.

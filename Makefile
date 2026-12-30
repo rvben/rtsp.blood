@@ -37,3 +37,11 @@ interop:
 	mkdir -p .build
 	cd interop && $(COMPILER) build interop.main --dev -o ../.build/interop
 	python3 -B interop/check.py .build/interop
+
+# Exercise the selected compiler even when the workspace pins a different version.
+.PHONY: compat
+compat: export BLOOD_TOOLCHAIN := local
+compat: export BLOOD_NO_VERDICT_CACHE := 1
+compat:
+	$(BLOOD) --version
+	$(MAKE) -j1 check
