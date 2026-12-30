@@ -36,6 +36,11 @@ RTSP/1.0 200 OK (CSeq 3)
 checks the current commit in a separate project. After a release, `make installed`
 installs the tagged dependency in an empty package cache and checks its output.
 
+`make interop` runs an FFmpeg publisher on loopback. It compares the requests,
+H.264 session description and interleaved RTP headers with an independent Python
+reader, then checks that truncating the last message is detected. Requires Python
+3.10+ and FFmpeg with libx264.
+
 ## Related Blood libraries
 
 - [onvif.blood](https://github.com/rvben/onvif.blood) Discover cameras, request stream URLs and control pan, tilt and zoom.

@@ -1,0 +1,33 @@
+namespace interop
+
+/// Read the publisher's side of a complete RTSP exchange, including interleaved data.
+fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let wire = std.sys.Stdio.read_all_bytes(1048576)?
+    let at = 0u64
+    while at < wire.len() {
+        match rtsp.next_piece(wire, at) {
+            .Message { message, to } => {
+                let seq = message.header("CSeq") ?? return 1
+                std.sys.Stdio.write_out("$seq ${message.first}\n")?
+                if message.first.starts_with("ANNOUNCE ") {
+                    let sdp = rtsp.Description.parse(std.text.from_utf8_lossy(message.body))
+                    for m in sdp.media {
+                        for c in m.codings {
+                            std.sys.Stdio.write_out("${m.kind} ${c.payload_type} ${c.name} ${c.clock}\n")?
+                        }
+                    }
+                }
+                at = to
+            }
+            .Packet { channel, from, to } => {
+                if channel == 0 {
+                    let h = rtsp.RtpHeader.parse(wire.view_of()[from..to]) ?? return 1
+                    std.sys.Stdio.write_out("RTP ${h.payload_type} ${h.sequence} ${h.time} ${h.ssrc}\n")?
+                } else if channel != 1 { return 1 }
+                at = to
+            }
+            _ => return 1
+        }
+    }
+    0
+}

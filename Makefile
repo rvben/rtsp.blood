@@ -10,6 +10,7 @@ lint:
 	$(BLOOD) check .
 	$(BLOOD) lint .
 	cd example && $(COMPILER) check .
+	cd interop && $(COMPILER) check .
 
 test:
 	$(BLOOD) test . --timeout 120
@@ -23,3 +24,9 @@ example:
 
 outside installed:
 	./scripts/consumer.sh "$@" "$(BLOOD)"
+
+.PHONY: interop
+interop:
+	mkdir -p .build
+	cd interop && $(COMPILER) build interop.main --dev -o ../.build/interop
+	python3 -B interop/check.py .build/interop

@@ -1,0 +1,6 @@
+Package {
+    name: "interop"
+    src: "."
+    caps: [.Stdio]
+    deps: [Dep { name: "rtsp", source: .Path { path: ".." } }]
+}
